@@ -110,6 +110,11 @@ const formData = reactive({
     headers: "",
     enabled: true,
   },
+  "streamable-http": {
+    url: "",
+    headers: "",
+    enabled: true,
+  },
 })
 
 // 表单验证
@@ -119,7 +124,7 @@ const isValid = computed(() => {
   if (transportType.value === "stdio") {
     return formData.stdio.command.trim() !== ""
   } else {
-    return formData.sse.url.trim() !== ""
+    return formData[transportType.value].url.trim() !== ""
   }
 })
 
@@ -134,6 +139,9 @@ const resetForm = () => {
   formData.sse.url = ""
   formData.sse.headers = ""
   formData.sse.enabled = true
+  formData["streamable-http"].url = ""
+  formData["streamable-http"].headers = ""
+  formData["streamable-http"].enabled = true
   readmeContent.value = "" // 重置README内容
   readmeUrl.value = "" // 重置URL输入框
 }
@@ -184,8 +192,9 @@ const autoFillForm = () => {
                 formData.stdio.env = envVars.join("\n")
               }
             } else if (serverConfig.url) {
-              transportType.value = "sse"
-              formData.sse.url = serverConfig.url
+              const declared = serverConfig.transportType || serverConfig.transport
+              transportType.value = declared === "streamable-http" ? declared : "sse"
+              formData[transportType.value].url = serverConfig.url
 
               // 处理请求头
               if (serverConfig.headers) {
@@ -193,7 +202,7 @@ const autoFillForm = () => {
                 for (const [key, value] of Object.entries(serverConfig.headers)) {
                   headerLines.push(`${key}: ${value}`)
                 }
-                formData.sse.headers = headerLines.join("\n")
+                formData[transportType.value].headers = headerLines.join("\n")
               }
             }
           }
@@ -240,16 +249,17 @@ const autoFillForm = () => {
                 formData.stdio.env = envVars.join("\n");
               }
             } else if (serverConfig.url) {
-              transportType.value = "sse";
-              formData.sse.url = serverConfig.url;
-              
+              const declared = serverConfig.transportType || serverConfig.transport;
+              transportType.value = declared === "streamable-http" ? declared : "sse";
+              formData[transportType.value].url = serverConfig.url;
+
               // 处理请求头
               if (serverConfig.headers) {
                 const headerLines = [];
                 for (const [key, value] of Object.entries(serverConfig.headers)) {
                   headerLines.push(`${key}: ${value}`);
                 }
-                formData.sse.headers = headerLines.join("\n");
+                formData[transportType.value].headers = headerLines.join("\n");
               }
             }
           }
@@ -285,7 +295,7 @@ watch(() => mcpStore.showAddNewDialog, (newVal) => {
       serverKey.value = mcp.key || ''
       
       // 设置传输类型
-      transportType.value = mcp.config?.transportType || 'stdio'
+      transportType.value = mcp.config?.transportType || mcp.config?.transport || (mcp.config?.url ? 'sse' : 'stdio')
       
       if (transportType.value === 'stdio') {
         // 填充命令
@@ -311,23 +321,23 @@ watch(() => mcpStore.showAddNewDialog, (newVal) => {
         
         // 设置启用状态
         formData.stdio.enabled = mcp.config?.enabled !== false
-      } else if (transportType.value === 'sse') {
+      } else if (transportType.value === 'sse' || transportType.value === 'streamable-http') {
         // 填充URL
-        formData.sse.url = mcp.config?.url || ''
-        
+        formData[transportType.value].url = mcp.config?.url || ''
+
         // 填充请求头
         if (mcp.config?.headers) {
           const headerLines = []
           for (const [key, value] of Object.entries(mcp.config.headers)) {
             headerLines.push(`${key}: ${value}`)
           }
-          formData.sse.headers = headerLines.join('\n')
+          formData[transportType.value].headers = headerLines.join('\n')
         } else {
-          formData.sse.headers = ''
+          formData[transportType.value].headers = ''
         }
-        
+
         // 设置启用状态
-        formData.sse.enabled = mcp.config?.enabled !== false
+        formData[transportType.value].enabled = mcp.config?.enabled !== false
       }
     } else {
       // 如果是新增模式，可以预填充一些信息
@@ -365,7 +375,7 @@ const handleSubmit = async () => {
       return
     }
     
-    if (transportType.value === "sse" && !formData.sse.url.trim()) {
+    if (transportType.value !== "stdio" && !formData[transportType.value].url.trim()) {
       toast({
         title: t('mcp.addNew.messages.validationFailed'),
         description: t('mcp.addNew.validation.urlRequired'),
@@ -410,24 +420,27 @@ const handleSubmit = async () => {
     } else {
       // 处理请求头，将换行分隔的键值对转换为对象
       let headers = {}
-      if (formData.sse.headers.trim()) {
-        const headerLines = formData.sse.headers.split("\n").filter((line) => line.trim())
+      if (formData[transportType.value].headers.trim()) {
+        const headerLines = formData[transportType.value].headers.split("\n").filter((line) => line.trim())
         for (const line of headerLines) {
-          const [key, value] = line.split(":").map((part) => part.trim())
-          if (key && value !== undefined) {
-            headers[key] = value
+          // 只按第一个冒号切分，值里可以再含冒号
+          const separator = line.indexOf(":")
+          if (separator > 0) {
+            headers[line.slice(0, separator).trim()] = line.slice(separator + 1).trim()
           }
         }
       }
 
       serverData[serverKey.value] = {
-        transportType: "sse",
-        url: formData.sse.url,
+        transportType: transportType.value,
+        url: formData[transportType.value].url,
         headers: headers,
-        enabled: formData.sse.enabled,
+        // 保留已有 env（如 ${FLOO_KEY} 占位符的取值），表单不编辑它
+        ...(mcpStore.selectedMcp?.config?.env ? { env: mcpStore.selectedMcp.config.env } : {}),
+        enabled: formData[transportType.value].enabled,
         // 添加名称和中文名称
-        name: mcpStore.selectedMcp?.Name || serverKey.value,
-        chineseName: mcpStore.selectedMcp?.ChineseName || mcpStore.selectedMcp?.Name || serverKey.value,
+        name: mcpStore.selectedMcp?.Name || mcpStore.selectedMcp?.config?.name || serverKey.value,
+        chineseName: mcpStore.selectedMcp?.ChineseName || mcpStore.selectedMcp?.config?.chineseName || mcpStore.selectedMcp?.Name || serverKey.value,
       }
     }
 
@@ -551,6 +564,12 @@ const handleSubmit = async () => {
                       <span>{{ t('mcp.addNew.transportTypes.sse') }}</span>
                     </div>
                   </SelectItem>
+                  <SelectItem value="streamable-http">
+                    <div class="flex items-center">
+                      <Globe class="w-4 h-4 mr-2" />
+                      <span>Streamable HTTP</span>
+                    </div>
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -598,13 +617,13 @@ const handleSubmit = async () => {
               </div>
             </div>
 
-            <!-- sse 配置 -->
-            <div v-if="transportType === 'sse'" class="space-y-4">
+            <!-- sse / streamable-http 配置 -->
+            <div v-if="transportType === 'sse' || transportType === 'streamable-http'" class="space-y-4">
               <div class="grid grid-cols-4 items-center gap-4">
                 <Label class="text-right" for="url">{{ t('mcp.addNew.form.url') }}</Label>
                 <Input
                   id="url"
-                  v-model="formData.sse.url"
+                  v-model="formData[transportType].url"
                   :placeholder="t('mcp.addNew.form.urlPlaceholder')"
                   class="col-span-3"
                 />
@@ -615,7 +634,7 @@ const handleSubmit = async () => {
                 <div class="col-span-3">
                   <Textarea
                     id="headers"
-                    v-model="formData.sse.headers"
+                    v-model="formData[transportType].headers"
                     :placeholder="t('mcp.addNew.form.headersPlaceholder')"
                     class="min-h-[120px]"
                   />

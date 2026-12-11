@@ -3,7 +3,9 @@ const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const {
   SSEClientTransport,
 } = require('@modelcontextprotocol/sdk/client/sse.js')
-// const {StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js')
+const {
+  StreamableHTTPClientTransport,
+} = require('@modelcontextprotocol/sdk/client/streamableHttp.js')
 const {
   StdioClientTransport,
 } = require('@modelcontextprotocol/sdk/client/stdio.js')
@@ -48,6 +50,7 @@ class McpService extends Service {
     const config = await this.getConfig()
     for (const key in config) {
       const serverConfig = config[key]
+      if (serverConfig.enabled === false) continue
       await this.connectServer(key, serverConfig)
     }
   }
@@ -56,20 +59,25 @@ class McpService extends Service {
     try {
       // this.ctx.logger.info('Init mcp client')
 
-      // 获取传输类型，默认为 stdio
-      const transportType = serverConfig.transport || 'stdio'
+      // 获取传输类型，默认为 stdio。UI 保存的是 transportType，
+      // 手写配置也可能用 transport；带 url 且未声明类型时按 SSE 处理（旧行为）。
+      const transportType =
+        serverConfig.transport ||
+        serverConfig.transportType ||
+        (serverConfig.url ? 'sse' : 'stdio')
       let transport
 
-      if (typeof serverConfig.url != 'undefined' || transportType === 'sse') {
-        const baseUrl = new URL(serverConfig.url)
+      if (transportType === 'sse' || transportType === 'streamable-http') {
         if (!serverConfig.url) {
-          throw new Error('SSE 传输类型需要提供 url 参数')
+          throw new Error(`${transportType} 传输类型需要提供 url 参数`)
         }
-        // this.ctx.logger.info('使用 SSE 传输连接服务器:', {
-        //   url: serverConfig.url,
-        //   headers: serverConfig.headers || {},
-        // })
-        transport = new SSEClientTransport(baseUrl)
+        const baseUrl = new URL(serverConfig.url)
+        const headers = this.buildHeaders(serverConfig)
+        const requestInit = Object.keys(headers).length ? { headers } : undefined
+        transport =
+          transportType === 'streamable-http'
+            ? new StreamableHTTPClientTransport(baseUrl, { requestInit })
+            : new SSEClientTransport(baseUrl, { requestInit })
       } else {
         // 使用默认的 stdio 传输
         const { command, args, env } = this.buildCommand(serverConfig)
@@ -120,6 +128,28 @@ class McpService extends Service {
   }
 
   /**
+   * 展开远程传输的请求头。值里可写 ${VAR} 占位符，依次从该服务器的
+   * env 配置和进程环境变量取值，例如:
+   *   "headers": { "Authorization": "Bearer ${FLOO_KEY}" },
+   *   "env": { "FLOO_KEY": "..." }
+   * 占位符无值时整条请求头会被丢弃，避免发出 "Bearer " 这类无效头。
+   */
+  buildHeaders(serverConfig) {
+    const headers = {}
+    for (const [key, value] of Object.entries(serverConfig.headers || {})) {
+      let missing = false
+      const expanded = String(value).replace(/\$\{(\w+)\}/g, (_, name) => {
+        const replacement =
+          (serverConfig.env && serverConfig.env[name]) || process.env[name]
+        if (!replacement) missing = true
+        return replacement || ''
+      })
+      if (!missing) headers[key] = expanded
+    }
+    return headers
+  }
+
+  /**
    * 重启所有MCP服务器
    */
   async restartServer() {
@@ -139,7 +169,7 @@ class McpService extends Service {
       // 重新初始化，但收集错误信息而不是中断
       const config = await this.getConfig()
       const results = {
-        total: Object.keys(config).length,
+        total: Object.values(config).filter(c => c.enabled !== false).length,
         success: 0,
         failed: 0,
         failedServers: [],
@@ -147,6 +177,7 @@ class McpService extends Service {
 
       for (const key in config) {
         const serverConfig = config[key]
+        if (serverConfig.enabled === false) continue
         const result = await this.connectServer(key, serverConfig)
 
         if (result.success) {
@@ -910,6 +941,7 @@ class McpService extends Service {
           chineseName: serverConfig.chineseName || serverConfig.name || key,
           transportType:
             serverConfig.transportType ||
+            serverConfig.transport ||
             (serverConfig.command ? 'stdio' : 'sse'),
           status,
           config: serverConfig,
